@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import {
   StyleSheet,
   Text,
@@ -6,6 +6,8 @@ import {
   ScrollView,
   TouchableOpacity,
   PanResponder,
+  PanResponderInstance,
+  Animated,
   Alert,
   Platform,
   StatusBar,
@@ -25,6 +27,13 @@ import {
 
 const MIN_SECTIONS = 3;
 const ROW_HEIGHT = 56;
+const USE_NATIVE_DRIVER = Platform.OS !== 'web';
+
+interface ActiveDragState {
+  id: HomeSectionItem['id'];
+  startIndex: number;
+  currentTargetIndex: number;
+}
 
 export default function CustomizeHomeScreen() {
   const router = useRouter();
@@ -32,16 +41,35 @@ export default function CustomizeHomeScreen() {
 
   const [sections, setSections] = useState<HomeSectionItem[]>([]);
   const [warningMessage, setWarningMessage] = useState<string | null>(null);
-  const [draggingIndex, setDraggingIndex] = useState<number | null>(null);
+  const [draggingId, setDraggingId] = useState<HomeSectionItem['id'] | null>(null);
 
-  // Keep a ref to the latest sections and dragging index to avoid stale closures in PanResponder
+  const scrollViewRef = useRef<ScrollView>(null);
   const sectionsRef = useRef<HomeSectionItem[]>([]);
   sectionsRef.current = sections;
 
-  const dragIndexRef = useRef<number | null>(null);
-  dragIndexRef.current = draggingIndex;
+  const activeDragRef = useRef<ActiveDragState | null>(null);
+  const isSettlingRef = useRef<boolean>(false);
+  const pendingResetRef = useRef<boolean>(false);
 
-  const accumulatedDyRef = useRef<number>(0);
+  const rowTranslateYRef = useRef<Record<string, Animated.Value>>({});
+  const panRespondersRef = useRef<Record<string, PanResponderInstance>>({});
+
+  const getRowTranslateY = (id: string) => {
+    if (!rowTranslateYRef.current[id]) {
+      rowTranslateYRef.current[id] = new Animated.Value(0);
+    }
+    return rowTranslateYRef.current[id];
+  };
+
+  useLayoutEffect(() => {
+    if (pendingResetRef.current) {
+      pendingResetRef.current = false;
+      Object.values(rowTranslateYRef.current).forEach((val) => {
+        val.stopAnimation();
+        val.setValue(0);
+      });
+    }
+  }, [sections]);
 
   useEffect(() => {
     loadSections();
@@ -55,6 +83,8 @@ export default function CustomizeHomeScreen() {
   };
 
   const handleToggleSection = async (index: number) => {
+    if (activeDragRef.current || isSettlingRef.current) return;
+
     const item = sections[index];
     if (!item) return;
 
@@ -99,62 +129,129 @@ export default function CustomizeHomeScreen() {
     );
   };
 
-  // Create a pan responder factory for holding & dragging on the left handle
-  const createRowPanResponder = (rowIndex: number) => {
-    return PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: (_evt, gestureState) => Math.abs(gestureState.dy) > 4,
-      onPanResponderGrant: () => {
-        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-        setDraggingIndex(rowIndex);
-        accumulatedDyRef.current = 0;
-      },
-      onPanResponderMove: (_evt, gestureState) => {
-        const currentIdx = dragIndexRef.current;
-        if (currentIdx === null) return;
+  const animateSiblingRows = (
+    draggedId: HomeSectionItem['id'],
+    startIndex: number,
+    targetIndex: number
+  ) => {
+    sectionsRef.current.forEach((item, idx) => {
+      if (item.id === draggedId) return;
 
-        const currentList = sectionsRef.current;
-        const totalDy = gestureState.dy - accumulatedDyRef.current;
+      let shift = 0;
+      if (targetIndex > startIndex && idx > startIndex && idx <= targetIndex) {
+        shift = -ROW_HEIGHT;
+      } else if (targetIndex < startIndex && idx >= targetIndex && idx < startIndex) {
+        shift = ROW_HEIGHT;
+      }
 
-        // Threshold to swap: when dragging down past half a row height
-        if (totalDy > ROW_HEIGHT * 0.7 && currentIdx < currentList.length - 1) {
-          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-          const nextList = [...currentList];
-          const temp = nextList[currentIdx];
-          nextList[currentIdx] = nextList[currentIdx + 1];
-          nextList[currentIdx + 1] = temp;
-
-          accumulatedDyRef.current += ROW_HEIGHT;
-          dragIndexRef.current = currentIdx + 1;
-          setDraggingIndex(currentIdx + 1);
-          setSections(nextList);
-        }
-        // Threshold to swap: when dragging up past half a row height
-        else if (totalDy < -ROW_HEIGHT * 0.7 && currentIdx > 0) {
-          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-          const nextList = [...currentList];
-          const temp = nextList[currentIdx];
-          nextList[currentIdx] = nextList[currentIdx - 1];
-          nextList[currentIdx - 1] = temp;
-
-          accumulatedDyRef.current -= ROW_HEIGHT;
-          dragIndexRef.current = currentIdx - 1;
-          setDraggingIndex(currentIdx - 1);
-          setSections(nextList);
-        }
-      },
-      onPanResponderRelease: async () => {
-        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-        setDraggingIndex(null);
-        accumulatedDyRef.current = 0;
-        await saveHomeSections(sectionsRef.current);
-      },
-      onPanResponderTerminate: async () => {
-        setDraggingIndex(null);
-        accumulatedDyRef.current = 0;
-        await saveHomeSections(sectionsRef.current);
-      },
+      Animated.timing(getRowTranslateY(item.id), {
+        toValue: shift,
+        duration: 120,
+        useNativeDriver: USE_NATIVE_DRIVER,
+      }).start();
     });
+  };
+
+  const setParentScrollEnabled = (enabled: boolean) => {
+    const node = scrollViewRef.current as unknown as {
+      setNativeProps?: (props: { scrollEnabled: boolean }) => void;
+    } | null;
+    if (node && typeof node.setNativeProps === 'function') {
+      node.setNativeProps({ scrollEnabled: enabled });
+    }
+  };
+
+  const finishDrag = (id: HomeSectionItem['id']) => {
+    setParentScrollEnabled(true);
+
+    const drag = activeDragRef.current;
+    if (!drag || drag.id !== id) return;
+    activeDragRef.current = null;
+
+    const { startIndex, currentTargetIndex } = drag;
+    const targetOffset = (currentTargetIndex - startIndex) * ROW_HEIGHT;
+
+    isSettlingRef.current = true;
+    Animated.timing(getRowTranslateY(id), {
+      toValue: targetOffset,
+      duration: 110,
+      useNativeDriver: USE_NATIVE_DRIVER,
+    }).start(() => {
+      isSettlingRef.current = false;
+
+      if (currentTargetIndex !== startIndex) {
+        const nextList = [...sectionsRef.current];
+        const [moved] = nextList.splice(startIndex, 1);
+        if (moved) {
+          nextList.splice(currentTargetIndex, 0, moved);
+        }
+        pendingResetRef.current = true;
+        setSections(nextList);
+        setDraggingId(null);
+        saveHomeSections(nextList);
+      } else {
+        Object.values(rowTranslateYRef.current).forEach((val) => {
+          val.stopAnimation();
+          val.setValue(0);
+        });
+        setDraggingId(null);
+      }
+    });
+  };
+
+  // Stable PanResponder per section id so state updates/re-renders never interrupt active drag gestures
+  const getRowPanResponder = (id: HomeSectionItem['id']) => {
+    if (!panRespondersRef.current[id]) {
+      panRespondersRef.current[id] = PanResponder.create({
+        onStartShouldSetPanResponder: () => !isSettlingRef.current,
+        onStartShouldSetPanResponderCapture: () => !isSettlingRef.current,
+        onMoveShouldSetPanResponder: () => !isSettlingRef.current,
+        onMoveShouldSetPanResponderCapture: () => !isSettlingRef.current,
+        onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
+        onPanResponderGrant: () => {
+          const startIndex = sectionsRef.current.findIndex((s) => s.id === id);
+          if (startIndex === -1) return;
+
+          setParentScrollEnabled(false);
+          activeDragRef.current = {
+            id,
+            startIndex,
+            currentTargetIndex: startIndex,
+          };
+          setDraggingId(id);
+          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+        },
+        onPanResponderMove: (_evt, gestureState) => {
+          const drag = activeDragRef.current;
+          if (!drag || drag.id !== id) return;
+
+          const list = sectionsRef.current;
+          const minDy = -drag.startIndex * ROW_HEIGHT;
+          const maxDy = (list.length - 1 - drag.startIndex) * ROW_HEIGHT;
+          const clampedDy = Math.max(minDy, Math.min(maxDy, gestureState.dy));
+
+          getRowTranslateY(id).setValue(clampedDy);
+
+          const rawTarget = drag.startIndex + Math.round(clampedDy / ROW_HEIGHT);
+          const nextTargetIndex = Math.max(0, Math.min(list.length - 1, rawTarget));
+
+          if (nextTargetIndex !== drag.currentTargetIndex) {
+            drag.currentTargetIndex = nextTargetIndex;
+            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            animateSiblingRows(id, drag.startIndex, nextTargetIndex);
+          }
+        },
+        onPanResponderRelease: () => {
+          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+          finishDrag(id);
+        },
+        onPanResponderTerminate: () => {
+          finishDrag(id);
+        },
+      });
+    }
+    return panRespondersRef.current[id];
   };
 
   // Color palette matching the reference screenshot and uns-app theme
@@ -180,7 +277,7 @@ export default function CustomizeHomeScreen() {
     uncheckCircleBorder: isDark ? '#64748b' : '#cbd5e1',
     reorderIcon: isDark ? '#64748b' : '#94a3b8',
     reorderIconDragging: '#10b981',
-    rowDraggingBg: isDark ? 'rgba(16, 185, 129, 0.12)' : 'rgba(16, 185, 129, 0.08)',
+    rowDraggingBg: isDark ? '#1b2c31' : '#ecfdf5',
   };
 
   return (
@@ -190,10 +287,11 @@ export default function CustomizeHomeScreen() {
 
       <SafeAreaView style={styles.safeArea} edges={['top', 'bottom', 'left', 'right']}>
         <ScrollView
+          ref={scrollViewRef}
           style={styles.scroll}
           contentContainerStyle={styles.scrollContent}
           showsVerticalScrollIndicator={false}
-          scrollEnabled={draggingIndex === null} // Prevent scroll while dragging a section
+          scrollEnabled={draggingId === null} // Prevent scroll while dragging a section
         >
           {/* ================= TOP ACTIONS (Matching Reference) ================= */}
           <View style={styles.topActionsRow}>
@@ -249,75 +347,91 @@ export default function CustomizeHomeScreen() {
           </View>
 
           {/* ================= SECTIONS LIST CARD ================= */}
-          <View style={[styles.card, { backgroundColor: colors.cardBg, borderColor: colors.cardBorder }]}>
+          <View
+            style={[
+              styles.card,
+              { backgroundColor: colors.cardBg, borderColor: colors.cardBorder },
+              Platform.OS === 'web' && ({ userSelect: 'none' } as any),
+            ]}
+          >
             {sections.map((section, index) => {
               const isEnabled = section.enabled;
-              const isDraggingThis = draggingIndex === index;
-              const rowPanResponder = createRowPanResponder(index);
+              const isDraggingThis = draggingId === section.id;
+              const rowPanResponder = getRowPanResponder(section.id);
 
               return (
-                <React.Fragment key={section.id}>
-                  {index > 0 && <View style={[styles.divider, { backgroundColor: colors.divider }]} />}
-
+                <Animated.View
+                  key={section.id}
+                  style={[
+                    styles.sectionRow,
+                    {
+                      transform: [
+                        { translateY: getRowTranslateY(section.id) },
+                        { scale: isDraggingThis ? 1.015 : 1 },
+                      ],
+                      zIndex: isDraggingThis ? 100 : 1,
+                      elevation: isDraggingThis ? 8 : 0,
+                      backgroundColor: isDraggingThis ? colors.rowDraggingBg : 'transparent',
+                    },
+                    isDraggingThis && styles.sectionRowDragging,
+                  ]}
+                >
+                  {/* Left: Hold & Drag Handle (Clean 3 lines only, matching screenshot) */}
                   <View
+                    {...rowPanResponder.panHandlers}
                     style={[
-                      styles.sectionRow,
-                      isDraggingThis && {
-                        backgroundColor: colors.rowDraggingBg,
-                        transform: [{ scale: 1.02 }],
-                      },
+                      styles.dragHandleTouch,
+                      Platform.OS === 'web' && ({ touchAction: 'none', userSelect: 'none', cursor: 'grab' } as any),
                     ]}
+                    hitSlop={{ top: 10, bottom: 10, left: 14, right: 14 }}
                   >
-                    {/* Left: Hold & Drag Handle (Clean 3 lines only, matching screenshot) */}
-                    <View
-                      {...rowPanResponder.panHandlers}
-                      style={styles.dragHandleTouch}
-                      hitSlop={{ top: 12, bottom: 12, left: 16, right: 16 }}
-                    >
-                      <Ionicons
-                        name="reorder-three-outline"
-                        size={26}
-                        color={isDraggingThis ? colors.reorderIconDragging : colors.reorderIcon}
-                      />
-                    </View>
-
-                    {/* Right: Title & Checkmark Circle (Tapping toggles) */}
-                    <TouchableOpacity
-                      style={styles.rowClickArea}
-                      onPress={() => handleToggleSection(index)}
-                      activeOpacity={0.65}
-                    >
-                      <Text
-                        style={[
-                          styles.sectionTitleText,
-                          {
-                            color: isEnabled ? colors.itemTitleActive : colors.itemTitleInactive,
-                          },
-                        ]}
-                      >
-                        {section.title}
-                      </Text>
-
-                      <View
-                        style={[
-                          styles.checkCircle,
-                          isEnabled
-                            ? {
-                                backgroundColor: colors.checkCircleBg,
-                                borderColor: colors.checkCircleBorder,
-                              }
-                            : {
-                                borderColor: colors.uncheckCircleBorder,
-                              },
-                        ]}
-                      >
-                        {isEnabled && (
-                          <Ionicons name="checkmark" size={15} color={colors.checkIcon} />
-                        )}
-                      </View>
-                    </TouchableOpacity>
+                    <Ionicons
+                      name="reorder-three-outline"
+                      size={26}
+                      color={isDraggingThis ? colors.reorderIconDragging : colors.reorderIcon}
+                    />
                   </View>
-                </React.Fragment>
+
+                  {/* Right: Title & Checkmark Circle (Tapping toggles) */}
+                  <TouchableOpacity
+                    style={styles.rowClickArea}
+                    onPress={() => handleToggleSection(index)}
+                    activeOpacity={0.65}
+                  >
+                    <Text
+                      style={[
+                        styles.sectionTitleText,
+                        {
+                          color: isEnabled ? colors.itemTitleActive : colors.itemTitleInactive,
+                        },
+                      ]}
+                    >
+                      {section.title}
+                    </Text>
+
+                    <View
+                      style={[
+                        styles.checkCircle,
+                        isEnabled
+                          ? {
+                              backgroundColor: colors.checkCircleBg,
+                              borderColor: colors.checkCircleBorder,
+                            }
+                          : {
+                              borderColor: colors.uncheckCircleBorder,
+                            },
+                      ]}
+                    >
+                      {isEnabled && (
+                        <Ionicons name="checkmark" size={15} color={colors.checkIcon} />
+                      )}
+                    </View>
+                  </TouchableOpacity>
+
+                  {index < sections.length - 1 && !isDraggingThis && (
+                    <View style={[styles.divider, { backgroundColor: colors.divider }]} />
+                  )}
+                </Animated.View>
               );
             })}
           </View>
@@ -421,11 +535,19 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   sectionRow: {
+    position: 'relative',
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
     height: ROW_HEIGHT,
-    paddingHorizontal: 16,
+    paddingLeft: 4,
+    paddingRight: 16,
+  },
+  sectionRowDragging: {
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.22,
+    shadowRadius: 8,
   },
   rowClickArea: {
     flexDirection: 'row',
@@ -449,13 +571,17 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   dragHandleTouch: {
-    paddingVertical: 10,
-    paddingHorizontal: 12,
+    height: '100%',
+    paddingLeft: 14,
+    paddingRight: 18,
     justifyContent: 'center',
     alignItems: 'center',
   },
   divider: {
+    position: 'absolute',
+    bottom: 0,
+    left: 16,
+    right: 16,
     height: StyleSheet.hairlineWidth,
-    marginHorizontal: 16,
   },
 });
